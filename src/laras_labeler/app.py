@@ -9,6 +9,7 @@ from pathlib import Path
 
 import contextlib
 import json
+import math
 import shutil
 import threading
 import time
@@ -54,6 +55,15 @@ class NewVideo(BaseModel):
     slp_path: str | None = None
 
 
+class SetObjectRois(BaseModel):
+    """Arena-object outlines for one clip, by object NAME: {"tunnel": [[x, y], ...], ...}. A name the
+    project's object list doesn't have is added to it. With `view`, the outlines are for that camera
+    view of the clip (display only); without, for the clip's own video, where they feed the object
+    features and the object suggestion. The whole set is replaced; {} clears it."""
+    rois: dict[str, list[list[float]]]
+    view: str | None = None
+
+
 class NewView(BaseModel):
     """Another camera's video of a clip's frames, with that camera's poses (project.add_view)."""
     name: str
@@ -93,7 +103,7 @@ class EditBehavior(BaseModel):
     name: str | None = None
     color: str | None = None
     key: str | None = None
-    feature_set: str | None = None   # None keeps current; 'all'|'spout'|'cage'|'spout_cage'|'no_social'|'pose'|'social'|'social_pose'
+    feature_set: str | None = None   # None keeps current; 'all'|'spout'|'cage'|'spout_cage'|'no_social'|'pose'|'social'|'social_pose'|'objects'|'objects_pose'
     directed: bool | None = None      # social behavior: each bout records an actor->target pair (independent of any HiDRA head)
     object_directed: bool | None = None   # each Happening bout records the object it is on (objects.py)
 
@@ -266,8 +276,11 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
                 "roi_recording_status": entry.get("roi_recording_status"),
                 # other camera views (display only): the switcher lists the clip's own view first
                 "main_view": proj.main_view_name(entry),
-                "views": [{k: w.get(k) for k in ("name", "width", "height", "has_poses")}
+                "views": [{**{k: w.get(k) for k in ("name", "width", "height", "has_poses")},
+                           "object_rois": [{"name": n, "points": pts} for n, pts in (w.get("object_rois") or {}).items()]}
                           for w in entry.get("views", [])],
+                # arena-object outlines on the clip's own video (object features, the object suggestion)
+                "object_rois": _object_rois_meta(proj, entry),
                 # age, genotype, the mice in the cage ... (clip_info.py): as last fetched, or what the clip's
                 # name alone says until a refresh has run (fetched_at None)
                 "clip_info": entry.get("clip_info") or clip_info.name_only(entry)}
@@ -667,9 +680,11 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
             if b.startswith("spout"): return "spout point"
             if b.startswith("cage"): return "cage ROI"
             if b.startswith("social"): return "social"
+            if b.startswith("obj_"): return "objects"
             return "pose/kinematics"
         sets = {}
-        for s in ["all", "spout", "spout_cage", "cage", "no_social", "pose", "social", "social_pose"]:
+        for s in ["all", "spout", "spout_cage", "cage", "no_social", "pose", "social", "social_pose",
+                  "objects", "objects_pose"]:
             cols = select_feature_cols(fnames, s) if fnames else []
             bases, seen = [], set()
             for c in cols:
@@ -930,6 +945,51 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
     @app.get("/api/projects/{pid}/videos/{vid}")
     def get_video(pid: str, vid: str):
         _video(pid, vid)
+        return _meta(pid, vid)
+
+    def _object_rois_meta(proj, entry: dict) -> list[dict]:
+        names = {o["id"]: o["name"] for o in objects.project_objects(proj)}
+        return [{"id": oid, "name": names.get(oid, oid), "points": pts}
+                for oid, pts in (entry.get("object_rois") or {}).items()]
+
+    @app.put("/api/projects/{pid}/videos/{vid}/object-rois")
+    def set_object_rois(pid: str, vid: str, body: SetObjectRois):
+        """Outline the arena objects on this clip (or on one of its camera views). On the clip's own
+        video they change its features (per-clip feature hash), so the next Train recomputes them."""
+        proj = _video(pid, vid)
+        entry = proj.video(vid)
+        if len(body.rois) > 50:
+            raise HTTPException(400, "at most 50 objects per clip")
+        clean = {}
+        for name, pts in body.rois.items():
+            name = " ".join(str(name).split())
+            if not name or len(name) > 64:
+                raise HTTPException(400, "an object name is 1-64 characters")
+            if len(pts) < 3 or any(len(q) != 2 or not all(math.isfinite(float(v)) for v in q) for q in pts):
+                raise HTTPException(400, f"{name}: an outline needs at least 3 finite [x, y] points")
+            clean[name] = [[float(x), float(y)] for x, y in pts]
+        if body.view:
+            view = next((w for w in entry.get("views", []) if w["name"] == body.view), None)
+            if view is None:
+                raise HTTPException(404, f"no view {body.view!r}")
+            if clean:
+                view["object_rois"] = clean
+            else:
+                view.pop("object_rois", None)
+            proj.save()
+            return _meta(pid, vid)
+        by_id = {}
+        for name, pts in clean.items():
+            objs = objects.project_objects(proj)
+            o = next((o for o in objs if o["name"].lower() == name.lower() or o["id"] == name), None)
+            if o is None:
+                o = objects.add_object(proj, name)
+            by_id[o["id"]] = pts
+        if by_id:
+            entry["object_rois"] = by_id
+        else:
+            entry.pop("object_rois", None)
+        proj.save()
         return _meta(pid, vid)
 
     @app.post("/api/projects/{pid}/videos/{vid}/views")

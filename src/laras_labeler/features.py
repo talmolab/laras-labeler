@@ -63,6 +63,14 @@ CAGE_ROI = [
     "cage_dist", "cage_dist_centroid", "cage_x", "cage_y", "cage_min_dist",
     "cage_facing", "cage_approach",
 ]
+# Arena OBJECTS -- added when feature_config["object_rois"] = {object id: [[x,y], ...]} is set (e.g. a
+# tunnel, ladder or climbing wall outlined in the clip's camera from 3D object tracking). Each signal is
+# taken against whichever object is NEAREST on that frame, so a clip with three objects and one with
+# two produce the same columns, and a classifier for "explores an object" carries across sessions
+# whose objects differ. Distances are INTO the outline (0 when inside), body-length-normalized.
+OBJECT_ROI = [
+    "obj_dist", "obj_dist_centroid", "obj_inside", "obj_min_dist", "obj_facing", "obj_approach",
+]
 BASE_FEATURES = INDIVIDUAL + SOCIAL
 
 ROLE_CANDIDATES = {
@@ -194,6 +202,23 @@ def _nearest_node_wall_dist(P: np.ndarray, poly: np.ndarray) -> np.ndarray:
         nan = np.isnan(blk[..., 0]) | np.isnan(blk[..., 1])
         # fmin/nanmin both ignore NaN, so a missing keypoint never wins the min.
         out = np.fmin(out, np.nanmin(np.where(nan, np.nan, dmin.reshape(F, T, n)), axis=2))
+    return np.where(np.isfinite(out), out, np.nan)
+
+
+def _nearest_node_region_dist(P: np.ndarray, poly: np.ndarray) -> np.ndarray:
+    """(F,T) distance from the CLOSEST keypoint of each animal INTO a polygon region (0 when any
+    keypoint is inside it) -- a paw on an object. The region counterpart of _nearest_node_wall_dist,
+    batched the same way. NaN where every keypoint of that animal is NaN."""
+    F, T, N, _ = P.shape
+    per = max(1, _POLY_CHUNK_ELEMS // max(F * T, 1))
+    out = np.full((F, T), np.inf)
+    for s in range(0, N, per):
+        blk = P[:, :, s:s + per, :]
+        n = blk.shape[2]
+        dmin, inside = _poly_scan(blk.reshape(F, T * n, 2), poly, want_inside=True)
+        d = np.where(inside, 0.0, dmin).reshape(F, T, n)
+        nan = np.isnan(blk[..., 0]) | np.isnan(blk[..., 1])
+        out = np.fmin(out, np.nanmin(np.where(nan, np.nan, d), axis=2))
     return np.where(np.isfinite(out), out, np.nan)
 
 
@@ -337,10 +362,13 @@ def _base_features(pose_xyc: np.ndarray, node_names: list[str], track_names: lis
         spout = config.get("spout")                               # [x, y] arena landmark, shared across clips (or None)
         spout_roi = config.get("spout_roi")                       # [[x,y], ...] polygon region (or None)
         cage_roi = config.get("cage_roi")                         # [[x,y], ...] arena-boundary polygon (or None)
+        obj_polys = [np.asarray(v, dtype="float64").reshape(-1, 2)  # {id: [[x,y], ...]} arena objects
+                     for _, v in sorted((config.get("object_rois") or {}).items()) if v is not None and len(v) >= 3]
         feat_names = (list(INDIVIDUAL)
                       + (list(SPOUT) if spout is not None else [])
                       + (list(SPOUT_ROI) if spout_roi is not None else [])
                       + (list(CAGE_ROI) if cage_roi is not None else [])
+                      + (list(OBJECT_ROI) if obj_polys else [])
                       + list(SOCIAL))
         base = {k: np.full((F, T), np.nan) for k in feat_names}
         dropped: list[str] = []
@@ -516,6 +544,26 @@ def _base_features(pose_xyc: np.ndarray, node_names: list[str], track_names: lis
                 base["cage_facing"] = np.abs(_signed_angle(heading, outward))   # 0 = facing the wall, pi = facing the cage center
             else:
                 dropped += ["cage_dist", "cage_facing"]
+
+        # arena objects: the cage/spout-ROI signals against the NEAREST object each frame (see OBJECT_ROI).
+        if obj_polys:
+            invv = (np.where(np.isfinite(ref) & (ref > 0), 1.0 / ref, 1.0)
+                    if do_scale else np.ones(T))[None, :]
+            d_cent = np.stack([_poly_signed_dist(centroid, poly)[0] for poly in obj_polys])     # (K,F,T)
+            near = np.argmin(np.where(np.isnan(d_cent), np.inf, d_cent), axis=0)                # (F,T)
+            d_near = np.nanmin(d_cent, axis=0)                                                  # NaN if absent
+            base["obj_dist_centroid"] = d_near * invv
+            base["obj_approach"] = -_grad_t(d_near, fps) * invv        # closing speed toward the nearest object
+            base["obj_min_dist"] = np.nanmin(np.stack([_nearest_node_region_dist(P, poly) for poly in obj_polys]),
+                                             axis=0) * invv            # any keypoint (a paw) on an object
+            if has_axis:
+                nose_d = [_poly_signed_dist(nose, poly) for poly in obj_polys]
+                base["obj_dist"] = np.nanmin(np.stack([d for d, _, _ in nose_d]), axis=0) * invv
+                base["obj_inside"] = np.nanmax(np.stack([i for _, i, _ in nose_d]), axis=0)   # nose in/over an object
+                centers = np.array([poly.mean(axis=0) for poly in obj_polys])                   # (K,2)
+                base["obj_facing"] = np.abs(_signed_angle(heading, centers[near] - centroid))  # 0 = facing it
+            else:
+                dropped += ["obj_dist", "obj_inside", "obj_facing"]
 
         # body-length-normalize the velocity/accel family so speeds are in body-lengths/s (invariant to
         # animal size & camera zoom). Distances are already /ref above; angles stay as-is. No axis -> skip.

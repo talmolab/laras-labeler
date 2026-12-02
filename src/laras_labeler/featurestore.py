@@ -32,7 +32,9 @@ def select_feature_cols(feature_names: list[str], feature_set: str | None) -> li
       arena families (spout* + cage*); 'no_social' → drop social*; 'pose' → kinematics only (no
       spout/cage/social); 'social' → social* (focal-vs-nearest-other) only; 'social_pose' → social +
       pose kinematics, no arena landmarks (for interaction behaviors like fighting/following that need
-      proximity AND motion). An unknown set or empty result falls back to all columns (never breaks fit)."""
+      proximity AND motion); 'objects' → obj* (nearest arena object) only; 'objects_pose' → objects +
+      cage + pose kinematics, no spout/social (object exploration, climbing on objects). An unknown set
+      or empty result falls back to all columns (never breaks fit)."""
     n = len(feature_names)
     if not feature_set or feature_set == "all":
         return list(range(n))
@@ -43,9 +45,12 @@ def select_feature_cols(feature_names: list[str], feature_set: str | None) -> li
         "cage":        lambda b: b.startswith("cage"),
         "spout_cage":  lambda b: b.startswith("spout") or b.startswith("cage"),
         "no_social":   lambda b: not b.startswith("social"),
-        "pose":        lambda b: not (b.startswith("spout") or b.startswith("cage") or b.startswith("social")),
+        "pose":        lambda b: not (b.startswith("spout") or b.startswith("cage") or b.startswith("social")
+                                      or b.startswith("obj_")),
         "social":      lambda b: b.startswith("social"),
-        "social_pose": lambda b: not (b.startswith("spout") or b.startswith("cage")),
+        "social_pose": lambda b: not (b.startswith("spout") or b.startswith("cage") or b.startswith("obj_")),
+        "objects":     lambda b: b.startswith("obj_"),
+        "objects_pose": lambda b: not (b.startswith("spout") or b.startswith("social")),
     }.get(feature_set)
     if keep is None:
         return list(range(n))
@@ -69,7 +74,8 @@ def feature_set_fallback(feature_names: list[str], feature_set: str | None) -> s
     no cage_*/spout_roi_* columns exist for a behavior whose feature_set asks only for those."""
     if not feature_set or feature_set == "all":
         return None
-    known = {"spout", "spout_only", "cage", "spout_cage", "no_social", "pose", "social", "social_pose"}
+    known = {"spout", "spout_only", "cage", "spout_cage", "no_social", "pose", "social", "social_pose",
+             "objects", "objects_pose"}
     if feature_set not in known:
         return (f"unknown feature_set {feature_set!r} — using all {len(feature_names)} columns; "
                 f"pick one of {', '.join(sorted(known))}")
@@ -78,11 +84,12 @@ def feature_set_fallback(feature_names: list[str], feature_set: str | None) -> s
         # from the empty-match fallback, by checking whether ANY name is in the requested family
         base = lambda nm: nm.split("__")[0]
         fams = {"spout": ("spout",), "spout_only": ("spout",), "cage": ("cage",),
-                "spout_cage": ("spout", "cage"), "social": ("social",)}.get(feature_set)
+                "spout_cage": ("spout", "cage"), "social": ("social",), "objects": ("obj_",)}.get(feature_set)
         if fams and not any(base(nm).startswith(f) for nm in feature_names for f in fams):
             return (f"feature_set {feature_set!r} matched NO columns on this clip, so all "
                     f"{len(feature_names)} were used instead. The clip is almost certainly missing the "
-                    f"ROI that produces those features — set its spout/cage ROI and rebuild features.")
+                    f"ROI that produces those features — set its spout/cage ROI (or, for objects, its object "
+                    f"outlines) and rebuild features.")
     return None
 
 
@@ -97,6 +104,11 @@ def suggest_feature_set(name: str) -> tuple[str | None, str]:
     def has(*ws):
         return any(w in n for w in ws)
 
+    # arena OBJECTS first: "explores the tunnel" or "climbs the ladder" is about where the objects are,
+    # and the object words would otherwise fall through to the climb/rear or social rules below
+    if has("object", "tunnel", "cylinder", "triangle", "wheel", "ladder", "dispenser", "climbing wall",
+           "mini wall", "novel"):
+        return "objects_pose", "object behavior — distance to the nearest object, plus the body's own motion"
     # arena-position behaviors FIRST, so e.g. 'wall-following' isn't mis-read as social 'following'
     if has("thigmotax", "wall-follow", "wall follow", "perimeter", "center-cross", "center cross"):
         return "cage", "location behavior — arena-position (cage) features are the signal"
@@ -157,7 +169,7 @@ class FeatureStore:
         project-wide default, so clips from different cameras carry their own arena landmarks. Because
         this feeds the per-video feature hash, changing one clip's ROI invalidates only that clip."""
         cfg = dict(proj.manifest["feature_config"])
-        for k in ("spout", "spout_roi", "cage_roi", "social_start", "social_end"):
+        for k in ("spout", "spout_roi", "cage_roi", "object_rois", "social_start", "social_end"):
             if entry.get(k) is not None:
                 cfg[k] = entry[k]
         return cfg

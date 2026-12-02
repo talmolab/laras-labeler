@@ -11,7 +11,9 @@ objects the HCM database outlines, and the annotator can add more ("nest", "toy"
     spout        the water spout                  `spout_roi` polygon, else the `spout` point
 
 The ROIs are the ones the HCM auto-fill (`hcm_roi.py`) pulls from the database on clip open, or that
-were drawn by hand. An added object has no ROI field: it can be picked, but not suggested.
+were drawn by hand. An added object has no ROI field of its own; it is outlined on a clip by that
+clip's `object_rois` ({object id: polygon}, e.g. from 3D object tracking projected into the camera),
+and can be picked but not suggested on a clip without one.
 
 `suggest` ranks the objects with an outline on the clip by how close the acting animal's nose stays
 to each: the median over the bout of the nose's distance to the object, in pixels. For a "region"
@@ -76,10 +78,14 @@ def geometry(proj, entry: dict) -> dict:
     on this clip. A clip's own ROI wins over the project-wide one, as for features
     (FeatureStore._clip_cfg); the spout falls back to its point."""
     fc = proj.manifest.get("feature_config") or {}
+    clip_rois = entry.get("object_rois") or {}
     out = {}
     for o in project_objects(proj):
         field = o.get("roi")
         if not field:
+            poly = clip_rois.get(o["id"])
+            if poly and len(poly) >= 3:
+                out[o["id"]] = ("polygon", [[float(x), float(y)] for x, y in poly])
             continue
         poly = entry.get(field) if entry.get(field) is not None else fc.get(field)
         if poly and len(poly) >= 3:

@@ -596,6 +596,8 @@
             <option value="pose">Pose only</option>
             <option value="social">Social only</option>
             <option value="social_pose">Social + pose</option>
+            <option value="objects">Objects only</option>
+            <option value="objects_pose">Objects + pose</option>
           </select>
           <span></span>
           <button id="featDiffBtn" title="How keypoint features differ between positive and negative frames">📈 Feature diff</button>
@@ -1710,6 +1712,28 @@ function drawFeederRoi() {
   }
   octx.restore();
 }
+// Arena-object outlines (tunnel, ladder, ...): the clip's own (meta.object_rois, which feed the object
+// features) or, in another camera view, that view's. Teal, dashed, named at their centre.
+function drawObjectRois() {
+  if (!meta) return;
+  const view = curView ? (meta.views || []).find(v => v.name === curView) : null;
+  const rois = ((view ? view.object_rois : meta.object_rois) || []).filter(r => r.points && r.points.length >= 3);
+  if (!rois.length) return;
+  octx.save(); octx.lineWidth = 2; octx.setLineDash([6, 4]);
+  octx.font = "bold 13px system-ui"; octx.textAlign = "center"; octx.textBaseline = "middle";
+  for (const r of rois) {
+    const pts = r.points;
+    octx.strokeStyle = "#3fd0b8"; octx.fillStyle = "rgba(63,208,184,0.10)";
+    octx.beginPath();
+    pts.forEach(([x, y], i) => i ? octx.lineTo(x, y) : octx.moveTo(x, y));
+    octx.closePath(); octx.fill(); octx.stroke();
+    const cx = pts.reduce((a, p) => a + p[0], 0) / pts.length, cy = pts.reduce((a, p) => a + p[1], 0) / pts.length;
+    octx.lineWidth = 3; octx.strokeStyle = "rgba(0,0,0,0.6)"; octx.strokeText(r.name, cx, cy);
+    octx.fillStyle = "#3fd0b8"; octx.fillText(r.name, cx, cy);
+    octx.lineWidth = 2;
+  }
+  octx.restore();
+}
 function noseIndex() {
   const nm = skeleton && skeleton.roles && skeleton.roles.nose;
   const nodes = (skeleton && skeleton.nodes) || [];
@@ -1774,11 +1798,14 @@ function drawApproaches() {
 }
 function drawPose() {
   octx.clearRect(0, 0, overlay.width, overlay.height);
-  if (!curView && (el("showRois").checked || drawingRoi())) {   // the ROIs checkbox: the view only (features still use them); clip's own view only
-    drawSpoutMarker();                                  // spout landmark
-    drawSpoutRoi();                                     // spout ROI polygon
-    drawCageRoi();                                      // cage-boundary ROI polygon
-    drawFeederRoi();                                    // feeder top / side outlines (from the HCM DB)
+  if (el("showRois").checked || drawingRoi()) {         // the ROIs checkbox: the view only (features still use them)
+    if (!curView) {                                     // these are in the clip's own view's pixels
+      drawSpoutMarker();                                // spout landmark
+      drawSpoutRoi();                                   // spout ROI polygon
+      drawCageRoi();                                    // cage-boundary ROI polygon
+      drawFeederRoi();                                  // feeder top / side outlines (from the HCM DB)
+    }
+    drawObjectRois();                                   // arena objects: every view carries its own outlines
   }
   drawApproaches();                                     // confirmed-positive nose approach paths (toggle)
   updateTrackBadge();                                   // "track N" badge on the video, both pose modes
@@ -2845,6 +2872,8 @@ const FEATSET_DESC = {
   spout_cage: "<b>Spout + cage</b> — both arena-landmark families (nose→spout & distance-to-wall), no pose/social. For behaviors tied to arena geometry.",
   social: "<b>Social only</b> — just the focal-vs-nearest-other features (distance, facing, approach rate). For interaction behaviors defined purely by another mouse; usually pair with pose (Social + pose).",
   social_pose: "<b>Social + pose</b> — multi-mouse interaction features + individual body kinematics, no arena landmarks. Best for behaviors like fighting / following that need both proximity AND motion.",
+  objects: "<b>Objects only</b> — distance to the nearest arena object (nose, body, closest paw), nose inside its outline, facing it and approaching it (needs the clip's object outlines). Isolates “at an object”; usually pairs better with pose.",
+  objects_pose: "<b>Objects + pose</b> — the nearest-object features + distance to the walls + body kinematics, no spout/social. For object exploration, climbing on or into objects.",
 };
 let featSetInfo = null;   // {set: {n_cols, n_signals, by_family:{fam:[signals]}}} — exact composition, fetched once
 function featSetComposition(fs) {   // "exactly what informs the model": the base signals this set feeds, by family
@@ -3993,7 +4022,8 @@ function compareTable(b, m, meta) {
     + `</table>`;
 }
 const FS_COLORS = { spout: "#4ad0ff", spout_cage: "#6ea8fe", cage: "#e0a340", no_social: "#7fb069",
-                    pose: "#b07cc6", social: "#e8709a", social_pose: "#cf5fb0", all: "#c26", "(unrecorded)": "#8b93a2" };
+                    pose: "#b07cc6", social: "#e8709a", social_pose: "#cf5fb0", objects: "#3fb8a5",
+                    objects_pose: "#2e9c8c", all: "#c26", "(unrecorded)": "#8b93a2" };
 // convergence signal — "is this behavior done, or keep labeling?" from the observational learning
 // curve (current feature set's runs). Regresses AP on positive-bout count over the MATURE part of the
 // curve (drops unreliable tiny-sample early runs), reports the slope per +10 bouts, and a verdict.
