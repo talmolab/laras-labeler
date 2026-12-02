@@ -80,7 +80,9 @@ def test_add_view_and_serve_it(clip):
                json={"name": "camB", "video_path": str(media / "b.mp4"), "slp_path": str(media / "b.slp")})
     assert r.status_code == 200, r.text
     assert r.json()["view"] == {"name": "camB", "width": 80, "height": 60, "has_poses": True}
-    assert c.get(f"/api/projects/{pid}/videos/{vid}").json()["views"] == [r.json()["view"]]
+    listed = c.get(f"/api/projects/{pid}/videos/{vid}").json()["views"]
+    assert [{k: w[k] for k in r.json()["view"]} for w in listed] == [r.json()["view"]]
+    assert listed[0]["object_rois"] == []                       # no object outlines in this view yet
 
     main = _poses(c, f"/api/projects/{pid}/poses/{vid}")
     other = _poses(c, f"/api/projects/{pid}/poses/{vid}?view=camB")
