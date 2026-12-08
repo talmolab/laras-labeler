@@ -9,6 +9,7 @@ so it is comparable across videos in a project.
 
 from __future__ import annotations
 
+import functools
 import warnings
 
 import numpy as np
@@ -197,11 +198,22 @@ def _nearest_node_wall_dist(P: np.ndarray, poly: np.ndarray) -> np.ndarray:
     return np.where(np.isfinite(out), out, np.nan)
 
 
+@functools.cache
+def _xarray_without_numbagg() -> None:
+    """xarray's optional accelerator, numbagg, runs numba in parallel. Under numba's workqueue
+    threading layer (the only one a pip install has on a Mac) two threads doing that at once abort
+    the whole server, and feature builds run on several threads. bottleneck and numpy are thread-safe."""
+    import xarray as xr
+    xr.set_options(use_numbagg=False)
+
+
 def _clean(pose_xy: np.ndarray, conf: np.ndarray, node_names: list[str],
            track_names: list[str], fps: float, threshold: float) -> np.ndarray:
     """movement cleaning: confidence filter -> interpolate -> rolling median. Returns (F,T,N,2)."""
     from movement.filtering import filter_by_confidence, interpolate_over_time, rolling_filter
     from movement.io import load_poses
+
+    _xarray_without_numbagg()
 
     # sleap (F,T,N,C) -> movement position (F,C,N,T), confidence (F,N,T)
     position = np.transpose(pose_xy, (0, 3, 2, 1)).astype("float32")

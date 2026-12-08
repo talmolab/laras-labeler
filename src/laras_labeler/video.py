@@ -79,8 +79,13 @@ class OpenVideo:
 
     @property
     def track_names(self) -> list[str]:
+        """One name per column of `poses()`. When no frame holds more than one instance, sleap-io
+        writes a single column in frame order however many tracks the file lists (a one-animal video
+        whose tracker started new tracks), so the names are cut or padded to the columns."""
         h = self.header
-        return list(h.track_names) if h else [t.name for t in self.labels.tracks]
+        names = list(h.track_names) if h else [t.name for t in self.labels.tracks]
+        n = int(self.poses().shape[1])
+        return names[:n] + [f"track_{i}" for i in range(len(names), n)]
 
     def poses(self) -> np.ndarray:
         if self._poses is None:
@@ -97,7 +102,7 @@ class OpenVideo:
         return {
             "nodes": list(sk.node_names),
             "edges": [list(e) for e in sk.edge_inds],
-            "tracks": [t.name for t in self.labels.tracks],
+            "tracks": self.track_names,
         }
 
     def frame(self, idx: int) -> np.ndarray:
