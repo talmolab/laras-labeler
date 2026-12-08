@@ -289,6 +289,24 @@ and consistency across days in one number. With two mice, guessing scores 50%. A
 where names drift. Only frames with both tails visible can be judged by eye, so the sample is of those
 frames.
 
+
+## Finding identity swaps in clips
+
+`scripts/find_id_swaps.py` lists the moments in each clip where two tracks trade mice: track 1 suddenly sits where
+mouse 2 was while track 2 sits where mouse 1 was. It works on any tracked .slp (a re-ID'd clip, or one straight from
+the tracker), so the swaps can be checked in the labeler and reported to whoever made the identities. Point it at a
+labeling project (every clip with poses) or at .slp files:
+
+```bash
+uv run python scripts/find_id_swaps.py ~/laras-projects/hidralabel
+```
+
+It prints, per clip, how many swaps and when (minutes:seconds into the clip), and writes `id_swaps.csv` in the
+project folder with one row per swap (clip, frame, time, which tracks). A swap is called when the "crossed" reading
+(each track jumped to the other mouse's last position) explains the motion far better than the straight one and
+the straight one would need a jump of at least half a body length; two mice crossing paths or huddling don't
+trigger it. Positions are body centroids (tail points left out). A lone jump of 3+ body lengths within 0.1 s is
+listed separately as `jump` (a name moved onto a mouse whose own track had dropped out).
 ## History
 
 This started as a subdirectory of [talmolab/vibes](https://github.com/talmolab/vibes)
