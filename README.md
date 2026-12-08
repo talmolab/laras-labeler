@@ -10,37 +10,53 @@ format, milestones).
 
 ## Run it
 
-No clone, no virtualenv, no install step:
-
-```bash
-uvx --from git+https://github.com/talmolab/laras-labeler laras-labeler ~/my-projects
-```
-
-That fetches the code, resolves dependencies into a throwaway environment, starts the server and
-opens a browser. `~/my-projects` is a directory of on-disk projects; it is created on first run.
-
-```bash
-uvx --from git+https://github.com/talmolab/laras-labeler laras-labeler --help
-```
-
-To keep it around instead of re-resolving each time:
+Needs [uv](https://docs.astral.sh/uv/); uv fetches its own Python (3.12+), so you need no system
+Python, virtualenv or pip. The most reliable path is one command to install, then a normal command
+to run:
 
 ```bash
 uv tool install git+https://github.com/talmolab/laras-labeler
 laras-labeler ~/my-projects
 ```
 
-Or as a normal editable checkout:
+`~/my-projects` is a directory of on-disk projects, created on first run. It starts empty: create a
+project in the UI, then add clips by uploading a video + `.slp`, or by giving server-side paths
+(`POST /api/projects/{pid}/videos` with `video_path` / `slp_path`).
+
+Without installing anything at all:
+
+```bash
+uvx --from git+https://github.com/talmolab/laras-labeler laras-labeler ~/my-projects
+```
+
+That resolves into a throwaway environment each time. **On macOS this form can fail** with
+`realpath: command not found`: uv runs the console script straight out of its cache via a shim that
+needs `realpath`, which older macOS does not ship. It is not specific to this project (any `uvx`
+package fails the same way). Either use `uv tool install` above, or bypass the shim:
+
+```bash
+uvx --from git+https://github.com/talmolab/laras-labeler python -m laras_labeler.cli ~/my-projects
+```
+
+Or as an editable checkout, to work on the code:
 
 ```bash
 git clone https://github.com/talmolab/laras-labeler && cd laras-labeler
 uv sync && uv run laras-labeler ~/my-projects
 ```
 
-Needs Python 3.12+ (`movement` 0.17 does not support 3.11). On Intel macOS the dependency pins
-in `pyproject.toml` matter — see the note there; without them several of `movement`'s
-transitive dependencies build from source and fail.
+On Intel macOS the dependency pins in `pyproject.toml` matter — see the note there; without them
+several of `movement`'s transitive dependencies build from source and fail. Intel macOS also builds
+`bottleneck` from source, which needs the Xcode command-line tools; Apple Silicon and Linux get
+wheels for everything.
 
+Verify the core pipeline headlessly (needs a two-mouse SLEAP file with a `nose` node — the
+`mice.tracked.slp` sample lives in [`slp-viewer/`](https://github.com/talmolab/vibes/tree/main/slp-viewer)
+in the vibes repo):
+
+```bash
+uv run scripts/verify_pipeline.py path/to/mice.tracked.slp
+```
 
 ## HiDRA classifiers (`hidra-in-the-loop`)
 
@@ -88,14 +104,27 @@ This needs two things:
   uv run hidra-in-the-loop
   ```
 
-Clips from other experiments (not cut from an HCM recording) have no database to ask: the video
-toolbar shows **◎ Set spout**, **◇ Set spout ROI** and **▢ Set cage ROI** to draw them by hand, with
-a ✕ to clear. The default objects (feeder top / side, cage wall, spout) are HCM's arena. Remove the
-ones another experiment doesn't have with ✕ in the Objects card. Adding one back by name restores it.
+Clips from other experiments (not cut from an HCM recording) have no database to ask: the
+**Outlines ▾** menu at the top left of the video has **◎ Set spout**, **◇ Set spout ROI** and
+**▢ Set cage ROI** to draw them by hand, and items to clear them. **View** (top right of the video)
+shows or hides the outlines. The default objects (feeder top / side, cage wall, spout) are HCM's
+arena. The Objects card beside the video shows for a behavior marked *on object* (in its settings,
+the `<behavior> · … ▾` button in the Train row). Remove the objects another experiment doesn't have
+with the ✕ that appears when you point at a row. Adding one back by name restores it.
 
-When an HCM clip's outlines can't be loaded, the video toolbar shows **⚠ outlines not loaded from HCM**. Hover over it
+When an HCM clip's outlines can't be loaded, the top left of the video shows **⚠ outlines not loaded from HCM**. Hover over it
 to see why. `uv run python scripts/check_hcm_roi.py --clip <part of the clip name>` walks the lookup
 one step at a time for that clip.
+
+**Clip info.** Each clip's age (P day on the recording date), genotype, sex, the mice in the cage
+(each one's genotype, sex, date of birth, treatment and ID), cohort, camera and recording date and hour
+show in the clip picker (`P34 · SOD1 · …`), in the header and in **Clip ▾ → Clip info…**, and the
+*find a clip* box searches them (`P34`, `P30-40`, `SOD1`, `female`, `b21`, `cam_07`). They come from the
+HCM database when `HCM_DATABASE_URL` is set and the database answers, otherwise from the clip planner's
+`clips.summary.json` beside the clip, then from the clip's file name; Clip info says which for each field.
+When the database can't be reached (off the Salk network), clips keep what was last read from it, and it
+is asked again the next time the project is opened. The database doesn't record which track is which
+mouse. Clips from other experiments show nothing extra.
 
 ## Status
 
@@ -106,36 +135,6 @@ one step at a time for that clip.
 - **Next:** labeling (paint pos/neg ranges → per-frame parquet store, ethogram timeline, undo/redo)
   → on-disk project layer (PLAN §9) → feature cache job (PLAN §4) → **v0b** train/predict loop +
   prediction heatstrip.
-
-## Run (dev)
-
-The heavy part is the `movement` install; on Intel macOS it needs the viz-free recipe (PLAN §1):
-
-```bash
-git clone https://github.com/talmolab/laras-labeler.git
-cd laras-labeler
-uv venv --python 3.12 .venv
-uv pip install --python .venv sleap-io scikit-learn fastapi "uvicorn[standard]" python-multipart \
-    pandas pyarrow joblib pydantic numpy scipy xarray
-uv pip install --python .venv movement==0.17.0 --no-deps
-uv pip install --python .venv attrs pooch tqdm shapely PyYAML loguru orjson bottleneck
-uv pip install --python .venv -e . --no-deps
-
-# launch — pass a folder for your projects (created on first run); it prints the URL and opens the browser
-.venv/bin/laras-labeler ~/laras-projects
-```
-
-Verify the core pipeline headlessly:
-
-```bash
-.venv/bin/python scripts/verify_pipeline.py
-```
-
-The app starts with no projects. Create one in the UI, then add clips either by uploading a
-video + `.slp` or by giving server-side paths (`POST /api/projects/{pid}/videos` with
-`video_path` / `slp_path`). A small two-mouse SLEAP sample (`mice.tracked.slp` + `mice.mp4`)
-lives in [`slp-viewer/`](https://github.com/talmolab/vibes/tree/main/slp-viewer) in the vibes
-repo; `verify_pipeline.py` takes its path as the first argument (or via `LARAS_SAMPLE_SLP`).
 
 ## Taking stock of the classifier library
 
@@ -232,7 +231,7 @@ IN REVIEW  14 decisions (11 accepted) on 41s of proposed video in 3:04  ->  13.1
 
 It also prints accuracy against **cumulative minutes of annotation** — the axis that actually answers
 "how long to a usable model", where the Stats panel's learning curve plots accuracy per *bout*. In the app,
-**⤓ rounds** (top right) downloads the same per-round table; `GET /api/projects/{pid}/timing` returns
+**⬇ Export → Annotation timing (rounds)** (top right) downloads the same per-round table; `GET /api/projects/{pid}/timing` returns
 the full rollup as JSON.
 
 Time that is neither labeling nor reviewing — opening the project, picking a clip, reading Stats,
@@ -267,7 +266,7 @@ uv run python scripts/verify_event_log.py /tmp/synth
 review the model's candidates, Train again — with a break in the middle), keeps its own independent
 ledger of every action and when, and then checks the rollup against it: counts, per-phase
 attribution, round boundaries, dwell times, the break not being billed as work, and each surface
-(`/timing`, `/timing.csv`, `/events.jsonl`, the **⤓ rounds** button, `annotation_timing.py`).
+(`/timing`, `/timing.csv`, `/events.jsonl`, the **Export → Annotation timing** menu item, `annotation_timing.py`).
 
 ## Checking a tailreid run by eye
 

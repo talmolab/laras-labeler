@@ -20,14 +20,14 @@ from pydantic import BaseModel, Field, field_validator
 
 from fastapi.staticfiles import StaticFiles
 
-from . import config, hcm_roi, hidra, objects, poseio, trainpreview
+from . import clip_info, config, hcm_roi, hidra, objects, poseio, trainpreview
 from . import scale as pxscale
 from .config import Settings
 from .events import EventLog, rounds_csv
 from .features import quick_series, resolve_roles
 from .featurestore import FeatureStore
 from .importers import Importer
-from .jobs import JobCancelled, JobManager, raise_if_cancelled
+from .jobs import TERMINAL, JobCancelled, JobManager, raise_if_cancelled
 from .labels import LabelStore, obj_ids
 from .predict import CANDIDATE_ORDERS, Predictor
 from .project import DEFAULT_FEATURE_CONFIG, ProjectStore
@@ -256,7 +256,10 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
                 "social_start": entry.get("social_start"), "social_end": entry.get("social_end"), **eff,
                 **{k: entry.get(k) for k in hcm_roi.FEEDER_FIELDS},
                 "roi_checked": "roi_recording_status" in entry,
-                "roi_recording_status": entry.get("roi_recording_status")}
+                "roi_recording_status": entry.get("roi_recording_status"),
+                # age, genotype, the mice in the cage ... (clip_info.py): as last fetched, or what the clip's
+                # name alone says until a refresh has run (fetched_at None)
+                "clip_info": entry.get("clip_info") or clip_info.name_only(entry)}
 
     # Every background job is timed into the annotation event log (events.py). Round timings need to
     # separate the human's time from the machine's, and the machine's time has to be recorded where the
@@ -482,6 +485,91 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
             return {"looked_up": done, "of": len(_todo)}
 
         jobs.start("roi-autoload", _fn, meta={"pid": pid, "clips": len(todo)})
+
+    # Clip info (clip_info.py): one refresh job per project at a time, over the clips asked for, through ONE
+    # database connection, saving the project once at the end -- or on Stop, keeping what was fetched.
+    _info_jobs: dict = {}      # pid -> {"job": its Job, "todo": its clip list (grows: _clip_info_on_add), "closed"}
+
+    def _clip_info_job(pid: str, vids=None, missing_only: bool = False, queue: bool = False):
+        """(the job, started now?) -- the project's running clip-info job if there is one, else a new one over
+        `vids` (all clips when None), skipping clips that already have clip info when `missing_only`. (None,
+        False) when there is nothing to do. `queue` (a clip just added): while a job runs, `vids` join the end
+        of its list instead of waiting for the next refresh."""
+        proj = store.get(pid)
+        if proj is None:
+            return None, False
+        with _prewarm_lock:
+            run = _info_jobs.get(pid)
+            if run is not None and run["job"].status not in TERMINAL and not (queue and run["closed"]):
+                if queue and not run["closed"]:
+                    run["todo"].extend(v for v in vids or () if v not in run["todo"])
+                return run["job"], False
+            want = None if vids is None else set(vids)
+            todo = [v["video_id"] for v in proj.videos
+                    if (want is None or v["video_id"] in want) and not (missing_only and clip_info.has_info(v))]
+            if not todo:
+                return None, False
+            run = {"todo": todo, "closed": False}
+
+            def _fn(progress, _pid=pid, _run=run):
+                got: dict = {}
+                counts = {"clips": 0, "fetched": 0, "asked": 0, "from_db": 0, "no_recording": 0, "db_errors": 0}
+                first_error = None
+                cache: dict = {}                     # one read of each folder's clips.summary.json
+                todo, i = _run["todo"], 0
+                try:
+                    with clip_info.DBSession() as db:
+                        while True:
+                            with _prewarm_lock:      # a clip added meanwhile is on the list now, or never
+                                if i >= len(todo):
+                                    _run["closed"] = True
+                                    break
+                                vid, n = todo[i], len(todo)
+                            i += 1
+                            progress(int(100 * (i - 1) / n), f"looking up clip {i} of {n}")   # ■ Stop lands here
+                            p = store.get(_pid)
+                            entry = p.video(vid) if p else None
+                            if entry is None:
+                                continue
+                            info = clip_info.compute(entry, db, cache)
+                            got[vid] = info
+                            counts["fetched"] += 1
+                            if info.get("recording"):         # an HCM clip: the database was (or would be) asked
+                                counts["asked"] += 1
+                            if info["db_error"]:              # (it may keep what an earlier lookup read)
+                                counts["db_errors"] += 1
+                                first_error = first_error or info["db_error"]
+                            elif info["db_found"]:
+                                counts["from_db"] += 1
+                            elif info["db_found"] is False:
+                                counts["no_recording"] += 1
+                        progress(100, f"looked up {len(todo)} of {len(todo)}")
+                finally:
+                    with _prewarm_lock:
+                        _run["closed"] = True
+                    counts["clips"] = len(todo)
+                    p = store.get(_pid)
+                    if p is not None and got:
+                        for vid, info in got.items():
+                            entry = p.video(vid)
+                            if entry is not None:
+                                entry["clip_info"] = info
+                        p.save()
+                return {**counts, "db_error": first_error}
+
+            job = jobs.start("clip-info", _fn, meta={"pid": pid, "clips": len(todo)})
+            run["job"] = job
+            _info_jobs[pid] = run
+        return job, True
+
+    def _clip_info_on_add(pid: str, entry: dict) -> None:
+        """A new clip: what its name and planner summary say at once (no database), then its database
+        details in the background: a job of its own, or the end of the project's running one."""
+        try:
+            entry["clip_info"] = clip_info.compute(entry, None)
+        except Exception:  # noqa: BLE001  -- never let clip info stop a clip being added
+            return
+        _clip_info_job(pid, [entry["video_id"]], missing_only=True, queue=True)
 
     # ---- projects & videos ----
     @app.get("/api/projects")
@@ -774,8 +862,9 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
             entry = p.add_video(body.video_path, body.slp_path)
         except ValueError as e:
             raise HTTPException(409, str(e))
-        if _link_source(p.video(entry["video_id"])):   # a re-ID clip: note its recording while its summary is beside it
-            p.save()
+        _link_source(p.video(entry["video_id"]))   # a re-ID clip: note its recording while its summary is beside it
+        _clip_info_on_add(pid, p.video(entry["video_id"]))
+        p.save()
         _prewarm_features(pid, [entry["video_id"]])   # start computing features immediately in the background
         return p.video(entry["video_id"])
 
@@ -794,8 +883,9 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
                 shutil.copyfileobj(slp.file, f)
         try:
             entry = proj.add_video(str(vpath), str(spath) if spath else None)
-            if _link_source(proj.video(entry["video_id"])):   # found via the folder named inside the .slp
-                proj.save()
+            _link_source(proj.video(entry["video_id"]))   # found via the folder named inside the .slp
+            _clip_info_on_add(pid, proj.video(entry["video_id"]))
+            proj.save()
             _prewarm_features(pid, [entry["video_id"]])   # background feature compute right after upload
             return proj.video(entry["video_id"])
         except ValueError as e:
@@ -830,6 +920,41 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
     def get_video(pid: str, vid: str):
         _video(pid, vid)
         return _meta(pid, vid)
+
+    @app.get("/api/projects/{pid}/videos/{vid}/info")
+    def get_clip_info(pid: str, vid: str):
+        """This clip's age, genotype, cage ... as last fetched (clip_info.py), or, when no refresh has run
+        yet, what its name and the clip planner's summary say (fetched_at None). Never asks the database."""
+        entry = _video(pid, vid).video(vid)
+        return entry.get("clip_info") or clip_info.compute(entry, None)
+
+    @app.get("/api/projects/{pid}/clip-info")
+    def list_clip_info(pid: str):
+        """Every clip's clip info, for the GUI to pick up a refresh's results without re-reading the project."""
+        p = _proj(pid)
+        return {"videos": {v["video_id"]: v.get("clip_info") or clip_info.name_only(v) for v in p.videos}}
+
+    @app.post("/api/projects/{pid}/clip-info/refresh")
+    def refresh_clip_info(pid: str, body: dict = Body(default={})):
+        """Fetch clip info again, from the HCM database when it answers, in a background job: {"videos": [...]
+        or null for every clip, "missing_only": skip clips that already have it}. Only one runs per project:
+        while one is running this returns it (already_running). job_id None when there was nothing to do.
+        The job's result: how many clips were fetched, found in the database, not in it, and the first reason
+        the database couldn't be read."""
+        p = _proj(pid)
+        vids = body.get("videos")
+        if vids is not None:
+            if not isinstance(vids, list):
+                raise HTTPException(400, "videos must be a list of clip ids, or null for every clip")
+            unknown = [v for v in vids if p.video(str(v)) is None]
+            if unknown:
+                raise HTTPException(404, f"not in this project: {', '.join(map(str, unknown[:5]))}")
+            vids = [str(v) for v in vids]
+        job, started = _clip_info_job(pid, vids, bool(body.get("missing_only")))
+        if job is None:
+            return {"job_id": None, "status": "done", "clips": 0, "already_running": False}
+        return {"job_id": job.id, "status": job.status, "clips": job.meta.get("clips"),
+                "already_running": not started}
 
     @app.delete("/api/projects/{pid}/videos/{vid}")
     def remove_video(pid: str, vid: str):
@@ -1461,7 +1586,7 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
     def get_remaining(pid: str, vid: str, bid: int):
         """How many 'new' candidates each animal's queue still holds on this clip:
         {video_id, behavior_id, tracks: {"0": n, ...}, total, mode: "new"}. The review queue serves
-        candN at a time, so an exhausted batch is not an empty queue; this is the number that says
+        a batch (10) at a time, so an exhausted batch is not an empty queue; this is the number that says
         whether a clip x behavior x animal is done. Read-only and unlogged, so the GUI can refresh it
         after every decision."""
         _behavior(pid, bid)
@@ -1907,7 +2032,130 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
         proj.save()
         return beh["hidra"]
 
-    # ---- model comparison (Stats panel): zero-shot vs each fine-tune vs native, on a held-out test clip
+    # ---- model comparison (shown in 🧠 Models): zero-shot vs each fine-tune vs native, on a held-out test clip
+    # ── 🧠 Models overview: every behavior's models and which clips show the one in use ──────────
+    @app.get("/api/projects/{pid}/models")
+    def models_overview(pid: str):
+        """Per behavior: its models (in use, when trained, what each learned from) and, per clip,
+        whether the predictions come from the model in use (current / older / none / blocked). Reads
+        small files only, so it is quick on a ~200-clip project. Scores come from /compare."""
+        from . import modelsview
+        proj = _proj(pid)
+
+        def hidra_block(entry: dict) -> str | None:
+            return None if _effective_ppc(proj, entry)[0] else "no px/cm (HiDRA needs the clip's scale)"
+        out = modelsview.overview(store, predictor, trainer, pid, hidra_block)
+        for b in out["behaviors"]:                  # a sweep still running (e.g. started before a page reload)
+            j = _running_sweep(pid, b["behavior_id"])
+            if j is not None:
+                snap = j.snapshot()
+                b["sweep"] = {"job_id": j.id, "pct": snap.get("pct"), "msg": snap.get("msg")}
+        return out
+
+    _sweeps: dict[tuple[str, int], str] = {}          # (pid, bid) -> job id of a running "predict these clips"
+
+    def _running_sweep(pid: str, bid: int):
+        jid = _sweeps.get((pid, bid))
+        j = jobs.get(jid) if jid else None
+        return j if j is not None and j.status not in ("done", "error", "cancelled") else None
+
+    @app.post("/api/projects/{pid}/behaviors/{bid}/predict")
+    def predict_behavior_clips(pid: str, bid: int, videos: str | None = None):
+        """Predict ONE behavior with the model in use, on the clips listed in `videos` (comma-separated,
+        in that order), or on every clip whose predictions are out of date when omitted (held-out
+        test clips first). Other behaviors' predictions are left alone. Each clip is its own step: a
+        clip that fails is reported and the rest go on; ■ Stop (POST /jobs/{jid}/cancel) keeps what
+        is already done. HiDRA takes its one-at-a-time lock per clip, so a ▶ Predict or a fine-tune
+        clicked meanwhile gets in between clips instead of waiting hours."""
+        from . import modelsview
+        proj = _behavior(pid, bid)
+        beh = next(b for b in proj.behaviors if b["id"] == bid)
+        if _running_sweep(pid, bid) is not None:
+            raise HTTPException(409, f"already predicting {beh.get('name')} — its progress and ■ Stop are on its card in 🧠 Models")
+        hidra_bound = bool((beh.get("hidra") or {}).get("action"))
+        if hidra_bound:
+            from .predict import weights_mtime
+            h = beh["hidra"]
+            if h.get("weights") and weights_mtime(h["weights"]) is None:
+                raise HTTPException(409, "the fine-tuned checkpoints in use are missing from disk, so predicting "
+                                         "would only give the zero-shot head — fine-tune again first")
+        elif not trainer.model_meta(pid, bid):
+            raise HTTPException(409, "this behavior has no model yet — ⚙ Train it (or pick a HiDRA head) first")
+        if videos is None:
+            def hidra_block(entry: dict) -> str | None:
+                return None if _effective_ppc(proj, entry)[0] else "no px/cm"
+            ov = modelsview.overview(store, predictor, trainer, pid, hidra_block)
+            targets = next(b for b in ov["behaviors"] if b["behavior_id"] == bid)["fixable"]
+        else:
+            known = {v["video_id"] for v in proj.videos}
+            targets = [v for v in dict.fromkeys(x.strip() for x in videos.split(",")) if v and v in known]
+        if not targets:
+            raise HTTPException(409, "nothing to predict — every clip is up to date (or can't be predicted)")
+        name = beh.get("name") or f"behavior {bid}"
+
+        def job(progress):
+            done, skipped, n = [], [], len(targets)
+            model = meta = None
+            if not hidra_bound:
+                model, meta = trainer.load_model_and_meta(pid, bid)   # the version is captured WITH the model
+                if model is None:
+                    raise RuntimeError("this behavior's model is gone — train it again")
+            for i, vid in enumerate(targets):
+                lo, span = int(100 * i / n), max(1, int(100 / n))
+                step = lambda p, m, lo=lo, span=span, i=i: progress(lo + int(p * span / 100), f"{name}: clip {i + 1}/{n} · {m}")
+                try:
+                    step(0, "starting")                      # a ■ Stop lands here, between clips
+                    entry = store.get(pid).video(vid)
+                    if entry is None:
+                        raise RuntimeError("no longer in the project")
+                    if not entry.get("has_poses"):
+                        raise RuntimeError("no tracking file")
+                    live = next((b for b in store.get(pid).behaviors if b["id"] == bid), None)
+                    if live is None or bool((live.get("hidra") or {}).get("action")) != hidra_bound:
+                        skipped.append({"video_id": vid, "reason": "the behavior was deleted, or bound/unbound to a "
+                                                                   "HiDRA head, while predicting — the rest were left alone"})
+                        break
+                    if hidra_bound:
+                        with _hidra_exclusive(step, f"predicting {name}"):
+                            live = next((b for b in store.get(pid).behaviors if b["id"] == bid), None)
+                            if live is None or not (live.get("hidra") or {}).get("action"):
+                                skipped.append({"video_id": vid, "reason": "the behavior was unbound or deleted"})
+                                break
+                            _hidra_predict(pid, vid, [live], step)
+                    else:
+                        now = trainer.model_meta(pid, bid) or {}
+                        if now.get("version") != (meta or {}).get("version"):   # a Train finished meanwhile: use the new model,
+                            model, meta = trainer.load_model_and_meta(pid, bid)  # never write the old one over its lanes
+                            if model is None:
+                                skipped.append({"video_id": vid, "reason": "the behavior's model is gone"})
+                                break
+                        if features.status(pid, vid)["status"] != "ready":
+                            features.compute(pid, vid, lambda p, m, step=step: step(int(p * 0.8), f"features: {m}"))
+                        status = predictor.predict_one(pid, vid, bid, model=model, meta=meta)
+                        if status != "ok":
+                            raise RuntimeError(status)
+                    done.append(vid)
+                except JobCancelled:
+                    return {"behavior_id": bid, "videos": done, "skipped": skipped, "total": n, "stopped": True}
+                except Exception as e:  # noqa: BLE001 -- one clip's failure never ends the sweep
+                    skipped.append({"video_id": vid, "reason": str(e)[:300]})
+            out = {"behavior_id": bid, "videos": done, "skipped": skipped, "total": n}
+            try:
+                progress(100, f"{name}: done")
+            except JobCancelled:                             # Stop after the last clip: nothing left to stop
+                out["stopped"] = True
+            return out
+
+        # its own job kind: a long background sweep is not the "predict" a human sits and waits for, which
+        # the annotation-time rounds count as compute time (events.py)
+        # target_behavior_id, not behavior_id: the event log's rounds follow behavior_id, and a background
+        # sweep of one behavior must not split the round of the behavior being labeled meanwhile
+        j = _timed_job("predict_clips", pid, job, {"pid": pid, "target_behavior_id": bid, "n_clips": len(targets)},
+                       lambda r: {"n_done": len(r.get("videos") or []), "n_skipped": len(r.get("skipped") or []),
+                                  "stopped": bool(r.get("stopped"))})
+        _sweeps[(pid, bid)] = j.id
+        return {"job_id": j.id, "videos": targets}
+
     @app.get("/api/projects/{pid}/behaviors/{bid}/compare")
     def compare_models(pid: str, bid: int):
         from . import modelcompare
