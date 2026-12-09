@@ -37,6 +37,11 @@ features go to a local scratch folder, and ROIs come from his frozen rois.json s
     # every labeled clip of a project -> <project>/syllables/kmeans_4af6a884e786/<video_id>.npy
     uv run scripts/tom_syllables.py project ~/laras-projects/reid-b21-h04-h16 --workers 4
 
+Checked against Tom's own counts: reid-b21-h04-h16's 85 labeled-clip recordings match exactly in 78; in
+the other 7, 1-2 frames out of 200-380k land in another syllable (floating-point near-ties between two
+centroids, this Mac vs his Linux server; valid-frame counts identical). b7_20250522_h15 and _h06 (SOD1)
+match exactly.
+
 Clip output: int16 (n_frames, n_tracks) in the clip's own frame and track order (the order the labels
 use), -1 = no syllable. Each clip's tracks are matched to identities by name (mouse_i) and the match is
 checked against the poses themselves; index.json records that check and the recording-level one.
@@ -78,6 +83,7 @@ K = 100
 CHUNK = 30_000          # frames per chunk: 10 min at 50 fps
 MIN_VALID = 1000        # a mouse needs this many valid frames in a chunk to be assigned at all
 BLOCK = 4096            # configs/production_model.json inference_block_frames
+MIN_COMPARED = 50       # frames where a clip track and its identity both have a pose, to call a match
 VAST_PREFIXES = ("/root/vast/", "/mnt/vast/")
 HOME = Path.home()
 DEFAULT_CACHE = HOME / "tom_syllables" / "frames"
@@ -327,12 +333,21 @@ def identity_check(clip_slp: str, record: dict, share: Path, start: int, end: in
     """Does clip track mouse_i carry the same poses as identity i in Tom's relabeled recording?
     agreement[t][i] = share of frames, among those where both have a pose, with identical keypoints."""
     import sleap_io as sio
-    clip = sio.load_slp(clip_slp, open_videos=False, lazy=True)
+    clip = sio.load_slp(clip_slp, open_videos=False)
     names = [t.name for t in clip.tracks]
-    mine = clip.numpy(return_confidence=False).astype(np.float32)
+    # Built by track index, not with clip.numpy(): that returns a single untracked column when no frame
+    # holds more than one instance (see poseio.py), which would scramble the track order.
+    n_frames = max((lf.frame_idx for lf in clip.labeled_frames), default=-1) + 1
+    mine = np.full((n_frames, len(names), len(clip.skeletons[0].nodes), 2), np.nan, dtype=np.float32)
+    col = {id(t): i for i, t in enumerate(clip.tracks)}
+    for lf in clip.labeled_frames:
+        for inst in lf.instances:
+            if inst.track is not None and id(inst.track) in col:
+                mine[lf.frame_idx, col[id(inst.track)]] = inst.numpy()
     ref = relabeled_poses(record, share, start, end)
     n = min(len(mine), len(ref))
     agree = np.zeros((len(names), ref.shape[1]))
+    compared = np.zeros((len(names), ref.shape[1]), dtype=int)
     for t in range(len(names)):
         a = mine[:n, t]
         has_a = np.isfinite(a).any(axis=(1, 2))
@@ -340,11 +355,22 @@ def identity_check(clip_slp: str, record: dict, share: Path, start: int, end: in
             b = ref[:n, i]
             both = has_a & np.isfinite(b).any(axis=(1, 2))
             same = np.all((np.abs(a - b) < 1e-3) | (np.isnan(a) & np.isnan(b)), axis=(1, 2))
+            compared[t, i] = both.sum()
             agree[t, i] = (same & both).sum() / max(both.sum(), 1)
     by_name = [int(m.group(1)) if (m := re.fullmatch(r"mouse_(\d+)", nm)) else -1 for nm in names]
-    ok = all(i >= 0 and agree[t, i] >= 0.99 for t, i in enumerate(by_name))
-    return {"tracks": names, "identity_of_track": by_name, "agreement": agree.round(4).tolist(),
-            "ok": bool(ok)}
+    # A track with (almost) no poses in the clip can't be checked; that is not a mismatch.
+    verdict = []
+    for t, i in enumerate(by_name):
+        if i < 0 or i >= ref.shape[1]:
+            verdict.append("no identity by that name")
+        elif compared[t, i] < MIN_COMPARED:
+            verdict.append("too few poses to check")
+        else:
+            verdict.append("same mouse" if agree[t, i] >= 0.99 else "different poses")
+    return {"tracks": names, "identity_of_track": by_name, "verdict": verdict,
+            "agreement": agree.round(4).tolist(), "frames_compared": compared.tolist(),
+            "ok": not any(v in ("different poses", "no identity by that name") for v in verdict),
+            "all_checked": all(v == "same mouse" for v in verdict)}
 
 
 def find_record(video: dict, by_key: dict, by_stem: dict) -> dict | None:
@@ -360,6 +386,8 @@ def cmd_project(a):
     meta = json.loads((proj / "project.json").read_text())
     labeled = {p.stem for p in (proj / "labels").glob("*.parquet")}
     videos = [v for v in meta["videos"] if a.all or v["video_id"] in labeled]
+    if a.clips:
+        videos = [v for v in videos if v["video_id"] in set(a.clips)]
     records = load_records(share)
     by_key = {source_key(r["slp_path"]): r for r in records}
     by_stem = {r["reid_stem"]: r for r in records}
@@ -402,15 +430,20 @@ def cmd_project(a):
             if 0 <= i < syl.shape[1] and hi > s:
                 clip[: hi - s, t] = syl[s:hi, i]
         np.save(out / f"{v['video_id']}.npy", clip)
+        tom = check_against_tom(rec_npz, Path(a.tom_counts))
         index[v["video_id"]] = {
             "status": "ok" if ident["ok"] else "identity_mismatch", "recording_id": rid,
             "stem": r["reid_stem"], "batch": r["batch_id"], "genotype": r["experiment"],
             "age_at_recording_start": r["age"], "source_frames": [s, e],
             "frames_with_syllable": (clip >= 0).mean(axis=0).round(4).tolist(),
-            "identity_check": ident, "tom_check": check_against_tom(rec_npz, Path(a.tom_counts))}
-        flag = "" if ident["ok"] else "   <-- tracks don't match identities, see index.json"
-        print(f"  {v['video_id']}: {index[v['video_id']]['frames_with_syllable']} of frames "
-              f"have a syllable; Tom's counts match: {index[v['video_id']]['tom_check'].get('match')}{flag}")
+            "identity_check": ident, "tom_check": tom}
+        vs_tom = ("exact" if tom.get("match") else
+                  f"{tom['frames_in_another_syllable']} of {tom['assigned_frames']} frames differ"
+                  if tom.get("checked") and tom.get("valid_frames_equal") else tom.get("why", "differs"))
+        print(f"  {v['video_id']}: frames with a syllable per track "
+              f"{index[v['video_id']]['frames_with_syllable']}; vs Tom's counts: {vs_tom}; "
+              f"tracks: {', '.join(ident['verdict'])}"
+              + ("" if ident["ok"] else "   <-- see index.json"))
     index_path.write_text(json.dumps(index, indent=1))
     print(f"wrote {out}")
 
@@ -443,6 +476,7 @@ def main():
     p = sub.add_parser("project", help="every labeled clip of a labeler project")
     p.add_argument("project")
     p.add_argument("--all", action="store_true", help="every clip, not just the labeled ones")
+    p.add_argument("--clips", nargs="+", help="only these video ids")
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--out", help="default <project>/syllables/" + KMEANS)
     p.set_defaults(fn=cmd_project)
